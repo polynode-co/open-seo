@@ -1,4 +1,5 @@
-# Polynode's self-hosted OpenSEO (open-seo-selfhost.iker-gonzalez.workers.dev).
+# Polynode's self-hosted OpenSEO: https://seo.polynode.co, served by the Worker
+# open-seo-selfhost.iker-gonzalez.workers.dev behind Polynode's load balancer.
 #
 # This fork exists only to hold this workflow. Each run deploys the latest
 # tagged upstream release of every-app/open-seo, never this fork's main, so
@@ -12,7 +13,8 @@
 #                          Policies, Access: Organizations, Identity Providers, and Groups,
 #                          and Secrets Store (Alchemy's state store keeps its key there)
 #   CLOUDFLARE_ACCOUNT_ID
-#   ENV_SELFHOST           the full contents of .env.selfhost
+#   ENV_SELFHOST           the full contents of .env.selfhost, including
+#                          BETTER_AUTH_URL=https://seo.polynode.co (see the patch step)
 name: Deploy self-hosted OpenSEO
 
 on:
@@ -83,6 +85,34 @@ jobs:
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
+
+      # seo.polynode.co reaches the Worker through Polynode's Google load
+      # balancer, not as a Cloudflare custom domain, so CUSTOM_DOMAIN (which
+      # also attaches the domain to the Worker) cannot name it. Password
+      # sign-in and MCP OAuth build every URL from BETTER_AUTH_URL, and
+      # upstream derives that from CUSTOM_DOMAIN or the workers.dev name only.
+      # This makes a BETTER_AUTH_URL line in .env.selfhost win. It fails the
+      # run, before anything is deployed, if upstream's file no longer matches.
+      - name: Let .env.selfhost set BETTER_AUTH_URL
+        run: |
+          f=deploy/alchemy/alchemy.run.ts
+          if grep -q 'authUrlOverride' "$f"; then
+            echo "$f already reads BETTER_AUTH_URL on a self-host stage; nothing to patch."
+            exit 0
+          fi
+          count() { grep -cFx -- "$1" "$f" || true; }
+          decl='    let authUrl: string;'
+          branch='    } else if (customDomain) {'
+          if [ "$(count "$decl")" != 1 ] || [ "$(count "$branch")" != 1 ]; then
+            echo "::error::$f changed upstream: the BETTER_AUTH_URL patch no longer applies. Update the patch step in this workflow."
+            exit 1
+          fi
+          DECL="$decl" BRANCH="$branch" perl -0pi -e '
+            s/^\Q$ENV{DECL}\E$/    const authUrlOverride = prod ? "" : yield* optionalVar("BETTER_AUTH_URL");\n$ENV{DECL}/m;
+            s/^\Q$ENV{BRANCH}\E$/    } else if (authUrlOverride) {\n      authUrl = authUrlOverride;\n$ENV{BRANCH}/m;
+          ' "$f"
+          [ "$(grep -c 'authUrlOverride' "$f")" = 3 ] || { echo "::error::The BETTER_AUTH_URL patch did not apply cleanly to $f."; exit 1; }
+          git --no-pager diff --stat -- "$f"
 
       - name: Write .env.selfhost
         env:
